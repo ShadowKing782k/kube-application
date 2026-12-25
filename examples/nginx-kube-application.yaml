@@ -21,6 +21,9 @@ spec:
           containers:
             - name: nginx
               image: nginx:latest
+              resources:
+                requests:
+                  cpu: 50m
   serviceConfig:
     metadata:
       name: nginx1-service

@@ -1,77 +1,88 @@
 package io.phoenix;
 
+import io.fabric8.kubernetes.api.model.HasMetadata;
+import io.fabric8.kubernetes.api.model.Service;
+import io.fabric8.kubernetes.api.model.apps.Deployment;
+import io.fabric8.kubernetes.api.model.autoscaling.v2.HorizontalPodAutoscaler;
 import io.fabric8.kubernetes.client.KubernetesClient;
+import io.javaoperatorsdk.operator.api.config.informer.InformerConfiguration;
 import io.javaoperatorsdk.operator.api.reconciler.*;
-import io.phoenix.factory.KubernetesResource;
+import io.javaoperatorsdk.operator.processing.event.source.EventSource;
+import io.javaoperatorsdk.operator.processing.event.source.informer.InformerEventSource;
+import io.javaoperatorsdk.operator.processing.event.source.informer.Mappers;
 import io.phoenix.factory.ResourceFactory;
-import io.phoenix.watcher.KubeSubResourceWatcher;
+import io.phoenix.util.KubeUtil;
 import org.jboss.logging.Logger;
 
-import java.util.Arrays;
+import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 
 @ControllerConfiguration(finalizerName = "phoenix.io/finalizer")
 @MaxReconciliationInterval(interval = 300L, timeUnit = TimeUnit.SECONDS)
-public class KubeApplicationReconciler implements Reconciler<KubeApplication> {
+public class KubeApplicationReconciler implements Reconciler<KubeApplication>,
+        EventSourceInitializer<KubeApplication>, ErrorStatusHandler<KubeApplication> {
 
     private static final Logger log = Logger.getLogger(KubeApplicationReconciler.class);
+    private static final List<String> RESOURCE_TYPES = List.of("deployment", "service", "hpa");
+
     private final KubernetesClient client;
-    private final KubeSubResourceWatcher subResourceWatcher;
+    private final ResourceFactory factory = new ResourceFactory();
 
     public KubeApplicationReconciler(KubernetesClient client) {
         this.client = client;
-        this.subResourceWatcher = new KubeSubResourceWatcher(this.client, this);
-        this.subResourceWatcher.startWatchers();
-        Runtime.getRuntime().addShutdownHook(new Thread(subResourceWatcher::close));
-
     }
 
-    private static final ExecutorService executor = Executors.newFixedThreadPool(30);
+    /** Reconcile a KubeApplication whenever one of the resources it owns changes. */
+    @Override
+    public Map<String, EventSource> prepareEventSources(EventSourceContext<KubeApplication> context) {
+        return EventSourceInitializer.nameEventSources(
+                childEventSource(Deployment.class, context),
+                childEventSource(Service.class, context),
+                childEventSource(HorizontalPodAutoscaler.class, context));
+    }
 
-    static {
-        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
-            try {
-                log.info("Shutting down the shared executor...");
-                executor.shutdown();
-                if (!executor.awaitTermination(60, TimeUnit.SECONDS)) {
-                    executor.shutdownNow();
-                    log.warn("Terminated all executors gracefully within time");
-                }
-            } catch (InterruptedException e) {
-                log.warn("Could not terminate executors gracefully within time, forcefully shutting down");
-                executor.shutdownNow();
-            }
-        }));
+    private <R extends HasMetadata> EventSource childEventSource(Class<R> type, EventSourceContext<KubeApplication> context) {
+        return new InformerEventSource<>(InformerConfiguration.from(type, context)
+                .withLabelSelector(KubeUtil.MANAGED_BY_SELECTOR)
+                .withSecondaryToPrimaryMapper(Mappers.fromOwnerType(KubeApplication.class))
+                .build(), context);
     }
 
     @Override
-    public UpdateControl<KubeApplication> reconcile(KubeApplication resource, Context<KubeApplication> context) throws InterruptedException {
-        ResourceFactory factory = new ResourceFactory();
-        List<String> resourceTypes = Arrays.asList("deployment", "service", "hpa");
-        log.info("Triggered Reconciliation for " + resource.getMetadata().getName());
-        AtomicBoolean allResourcesReady = new AtomicBoolean(true);
-        for (String resourceType : resourceTypes) {
-            KubernetesResource resourceObj = factory.getResource(resourceType, client, resource);
-            executor.submit(() -> {
-                boolean resourceReady = resourceObj.apply();
-                if (!resourceReady) {
-                    allResourcesReady.set(false);
-                }
-            });
+    public UpdateControl<KubeApplication> reconcile(KubeApplication resource, Context<KubeApplication> context) {
+        log.infof("Reconciling %s/%s", resource.getMetadata().getNamespace(), resource.getMetadata().getName());
+
+        // Apply everything before reporting, so one slow resource does not hold back the others
+        List<String> notReady = new ArrayList<>();
+        for (String type : RESOURCE_TYPES) {
+            if (!factory.getResource(type, client, resource).apply()) {
+                notReady.add(type);
+            }
         }
 
-        // Check and update status
-        boolean allResourcesReadyStatus = allResourcesReady.get();
-        if (!allResourcesReadyStatus) {
-            resource.setStatus(new KubeApplicationStatus("All resources could not be created successfully"));
-        } else {
-            resource.setStatus(new KubeApplicationStatus("All resources created successfully"));
+        var status = notReady.isEmpty()
+                ? new KubeApplicationStatus(true, "All resources are ready")
+                : new KubeApplicationStatus(false, "Waiting for: " + String.join(", ", notReady));
+        if (status.equals(resource.getStatus())) {
+            return UpdateControl.noUpdate();
         }
-
+        resource.setStatus(status);
+        KubeUtil.generateEvent(resource, client, status.getMessage(), "Normal",
+                status.isReady() ? "Ready" : "Progressing");
         return UpdateControl.updateStatus(resource);
+    }
+
+    @Override
+    public ErrorStatusUpdateControl<KubeApplication> updateErrorStatus(KubeApplication resource,
+                                                                       Context<KubeApplication> context, Exception e) {
+        var status = new KubeApplicationStatus(false, "Failed to apply resources: " + e.getMessage());
+        if (status.equals(resource.getStatus())) {
+            return ErrorStatusUpdateControl.noStatusUpdate();
+        }
+        resource.setStatus(status);
+        KubeUtil.generateEvent(resource, client, status.getMessage(), "Warning", "ReconcileFailed");
+        return ErrorStatusUpdateControl.updateStatus(resource);
     }
 }

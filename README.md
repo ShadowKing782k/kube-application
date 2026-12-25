@@ -14,14 +14,16 @@ KubeApplication  -->  operator  -->  Deployment
 - Sets owner references, so deleting a `KubeApplication` removes its children
 - Watches the child resources and reconciles when they change
 - Reconciles again at least every 5 minutes
-- Records Kubernetes events while waiting for resources to become ready
+- Reports `status.ready` as true only once the Deployment has fully rolled out
+- Records a Kubernetes event when the status changes, including failures
+- Leaves the replica count to the HorizontalPodAutoscaler when it targets the Deployment
 
 ## Run locally
 
-You need JDK 21, a test cluster (for example kind or minikube) and `kubectl` pointing at it.
+You need JDK 21 or later, a test cluster (for example kind or minikube) and `kubectl` pointing at it.
 
 ```bash
-# Build, which also generates the CRD
+# Build and test, which also generates the CRD
 ./mvnw package
 
 # Install the CRD
@@ -39,9 +41,32 @@ In a second terminal:
 kubectl create namespace devops
 kubectl apply -f examples/nginx-kube-application.yaml
 kubectl get deployments,services,hpa -n devops
+kubectl get kubeapplication nginx1-kube-application -n devops -o jsonpath='{.status}'
 ```
 
-CPU-based autoscaling also needs metrics-server and CPU requests on the containers.
+CPU-based autoscaling also needs metrics-server in the cluster.
+
+## Install with Helm
+
+There is no public image yet, so build one and make it available to your cluster. For kind:
+
+```bash
+./mvnw package
+docker build -t kube-application:1.0.0 .
+kind load docker-image kube-application:1.0.0
+
+helm install kube-application charts \
+  --namespace kube-application --create-namespace \
+  --set image.repository=kube-application
+```
+
+The chart also installs the CRD from `charts/crds`. After changing the Java spec classes, refresh it:
+
+```bash
+cp target/kubernetes/kubeapplications.phoenix.io-v1.yml charts/crds/
+```
+
+Helm does not upgrade CRDs, so apply a changed CRD with `kubectl apply -f charts/crds`.
 
 ## Custom resource
 
@@ -51,10 +76,14 @@ CPU-based autoscaling also needs metrics-server and CPU requests on the containe
 | `spec.serviceConfig` | Service metadata and spec |
 | `spec.hpaConfig` | HorizontalPodAutoscaler metadata and spec |
 
+All three are required. Children are always created in the namespace of the `KubeApplication`.
+
 See [the example](examples/nginx-kube-application.yaml) for a complete resource.
 
-## Roadmap
+## Tests
 
-- Add unit and integration tests
-- Report status only after all child resources are ready
-- Finish the Helm chart in `charts/` (not ready for use yet)
+```bash
+./mvnw test
+```
+
+The tests run the reconciler against a mock API server, so they do not need a cluster.

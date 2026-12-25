@@ -22,6 +22,15 @@ rules:
     resources:
       - horizontalpodautoscalers
     verbs: ["get", "list", "watch", "patch", "update", "create", "delete"]
+  - apiGroups: [""]
+    resources:
+      - events
+    verbs: ["create"]
+  # The operator checks at startup that its CRD is installed
+  - apiGroups: ["apiextensions.k8s.io"]
+    resources:
+      - customresourcedefinitions
+    verbs: ["get", "list"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -34,4 +43,5 @@ roleRef:
 subjects:
   - kind: ServiceAccount
     name: {{ .Values.serviceAccount.name }}
+    namespace: {{ .Release.Namespace }}
 {{- end }}
