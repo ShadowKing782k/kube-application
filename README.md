@@ -1,101 +1,60 @@
+# kube-application
 
----
+A Kubernetes operator, built with Java 21 and Quarkus, that manages an application's Deployment, Service and HorizontalPodAutoscaler through a single `KubeApplication` custom resource.
 
-# kube-application Operator
+## How it works
 
-This Helm chart installs the `kube-application` operator, a Kubernetes operator built with Java and Quarkus. The operator manages custom resources (`kubeapplications`) and automatically creates and manages related deployments, services, and horizontal pod autoscalers.
-
-## Prerequisites
-
-- Kubernetes 1.21+
-- Helm 3.5+
-- Cluster-wide permissions to install RBAC resources.
-
-## Installation
-
-### Add the Helm Repository
-
-If hosting this Helm chart in a repository, you can add it to Helm:
-
-```bash
-helm repo add my-charts https://example.com/helm-charts
-helm repo update
+```
+KubeApplication  -->  operator  -->  Deployment
+                                -->  Service
+                                -->  HorizontalPodAutoscaler
 ```
 
-Replace `https://example.com/helm-charts` with the URL of your Helm chart repository.
+- Applies each child resource with server-side apply
+- Sets owner references, so deleting a `KubeApplication` removes its children
+- Watches the child resources and reconciles when they change
+- Reconciles again at least every 5 minutes
+- Records Kubernetes events while waiting for resources to become ready
 
-### Install the Chart
+## Run locally
 
-Install the chart in the `default` namespace or specify a namespace:
-
-```bash
-helm install kube-application my-charts/kube-application --namespace kube-application --create-namespace
-```
-
-- `kube-application` is the release name.
-- `my-charts/kube-application` refers to the chart.
-- `--namespace kube-application` creates the namespace `kube-application`.
-
-### Verify the Installation
-
-Check the deployed resources:
+You need JDK 21, a test cluster (for example kind or minikube) and `kubectl` pointing at it.
 
 ```bash
-kubectl get all -n kube-application
+# Build, which also generates the CRD
+./mvnw package
+
+# Install the CRD
+kubectl apply -f target/kubernetes/kubeapplications.phoenix.io-v1.yml
+
+# Start the operator
+./mvnw quarkus:dev
 ```
 
-Confirm the operator pod is running:
+## Try the example
+
+In a second terminal:
 
 ```bash
-kubectl logs -l app.kubernetes.io/name=kube-application -n kube-application
+kubectl create namespace devops
+kubectl apply -f examples/nginx-kube-application.yaml
+kubectl get deployments,services,hpa -n devops
 ```
 
-## Uninstallation
+CPU-based autoscaling also needs metrics-server and CPU requests on the containers.
 
-To uninstall the chart and all associated resources:
+## Custom resource
 
-```bash
-helm uninstall kube-application --namespace kube-application
-```
+| Field | Contents |
+| --- | --- |
+| `spec.deploymentConfig` | Deployment metadata and spec |
+| `spec.serviceConfig` | Service metadata and spec |
+| `spec.hpaConfig` | HorizontalPodAutoscaler metadata and spec |
 
-If you created the namespace for this chart, delete it as well:
+See [the example](examples/nginx-kube-application.yaml) for a complete resource.
 
-```bash
-kubectl delete namespace kube-application
-```
+## Roadmap
 
-## Configuration
-
-The chart provides minimal configuration. You can override the default values using the `--set` flag or a custom `values.yaml` file.
-
-### Example: Custom Image Tag
-
-```bash
-helm install kube-application my-charts/kube-application --set image.tag=1.1.0
-```
-
-### Example: Custom Values File
-
-```bash
-helm install kube-application my-charts/kube-application -f custom-values.yaml
-```
-
-## Values
-
-| Key                    | Default                | Description                                |
-|------------------------|------------------------|--------------------------------------------|
-| `replicaCount`         | `1`                    | Number of replicas for the operator        |
-| `image.repository`     | `docker.io/tejeshavadanam/kube-application` | Operator image repository                  |
-| `image.tag`            | `1.0.0`                | Operator image tag                         |
-| `image.pullPolicy`     | `Always`               | Image pull policy                          |
-| `serviceAccount.name`  | `kube-application`     | Name of the service account                |
-| `rbac.create`          | `true`                 | Whether to create RBAC resources           |
-
-## Notes
-
-- The operator is implemented using Java and the Quarkus framework.
-- The health endpoints `/q/health/live`, `/q/health/ready`, and `/q/health/started` are used for liveness, readiness, and startup probes.
-
---- 
-
-This README provides installation instructions, customization examples, and an overview of the operator's setup. Let me know if you need further modifications!
+- Add unit and integration tests
+- Report status only after all child resources are ready
+- Finish the Helm chart in `charts/` (not ready for use yet)
